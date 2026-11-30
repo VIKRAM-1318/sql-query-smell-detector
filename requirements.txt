@@ -1,0 +1,4 @@
+# sql-query-smell-detector — requirements
+# Stdlib only: no third-party dependencies.
+# Python 3.9+ is sufficient (argparse, json, re, pathlib).
+# This file intentionally lists no packages.
