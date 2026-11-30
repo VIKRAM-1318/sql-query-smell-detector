@@ -24,6 +24,8 @@ import json
 import sys
 from pathlib import Path
 
+__version__ = "1.1.0"
+
 REQUIRED_FIELDS = ("query", "severity", "category", "rule", "pattern", "evidence", "fix")
 SEVERITY_RANK = {"High": 0, "Medium": 1, "Low": 2}
 
@@ -37,6 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Validate SQL smell audit pipeline output.")
     parser.add_argument("--markdown", required=True, help="Markdown report from main_pipeline.py")
     parser.add_argument("--json", required=True, help="JSON report from main_pipeline.py")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args(argv)
 
     errors: list[str] = []
@@ -53,6 +56,11 @@ def main(argv: list[str] | None = None) -> int:
         payload = json.loads(json_path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError) as exc:
         fail(errors, f"JSON output is not valid JSON: {exc}")
+        print(f"Validation failed: {len(errors)} error(s)")
+        return 1
+
+    if not isinstance(payload, dict):
+        fail(errors, "JSON output is not an object")
         print(f"Validation failed: {len(errors)} error(s)")
         return 1
 
@@ -73,7 +81,11 @@ def main(argv: list[str] | None = None) -> int:
         fail(errors, f"total_findings ({payload.get('total_findings')}) != len(findings) ({len(findings)})")
 
     by_sev = payload.get("by_severity", {})
-    if isinstance(by_sev, dict) and sum(by_sev.values()) != len(findings):
+    if not isinstance(by_sev, dict):
+        fail(errors, "by_severity is not an object")
+    elif not all(isinstance(v, int) for v in by_sev.values()):
+        fail(errors, "by_severity contains non-integer counts")
+    elif sum(by_sev.values()) != len(findings):
         fail(errors, "by_severity does not sum to total findings")
 
     distinct = {f.get("query") for f in findings if isinstance(f, dict)}
@@ -101,10 +113,12 @@ def main(argv: list[str] | None = None) -> int:
             fail(errors, "Markdown report is missing the ranked findings table header")
         for f in findings:
             if isinstance(f, dict):
-                if f.get("query") not in md:
-                    fail(errors, f"Markdown report does not mention query {f.get('query')!r}")
-                if f.get("rule") not in md:
-                    fail(errors, f"Markdown report does not mention rule {f.get('rule')!r}")
+                query = str(f.get("query") or "")
+                rule = str(f.get("rule") or "")
+                if query and query not in md:
+                    fail(errors, f"Markdown report does not mention query {query!r}")
+                if rule and rule not in md:
+                    fail(errors, f"Markdown report does not mention rule {rule!r}")
 
     if errors:
         print(f"Validation failed: {len(errors)} error(s)")

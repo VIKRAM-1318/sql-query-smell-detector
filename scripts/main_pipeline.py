@@ -8,8 +8,8 @@ default: <output stem>.json).
 Rules are deterministic, regex-based static checks on query *text*.
 This tool NEVER executes SQL: it does not connect to any database, does
 not run queries, and needs no credentials. Destructive statements
-(UPDATE / DELETE without WHERE) are flagged as findings — they are
-analysed, never run.
+(UPDATE / DELETE without WHERE, TRUNCATE TABLE) are flagged as findings
+— they are analysed, never run.
 
 Usage:
     python3 scripts/main_pipeline.py --input sample_data/sample_input.json \
@@ -26,6 +26,8 @@ import re
 import sys
 from pathlib import Path
 
+__version__ = "1.1.0"
+
 SEVERITY_RANK = {"High": 0, "Medium": 1, "Low": 2}
 LARGE_TABLE_ROWS = 100_000
 
@@ -33,9 +35,11 @@ SELECT_STAR_RE = re.compile(r"\bSELECT\s+\*(?!\w)", re.I)
 SELECT_DISTINCT_RE = re.compile(r"\bSELECT\s+DISTINCT\b", re.I)
 CROSS_JOIN_RE = re.compile(r"\bCROSS\s+JOIN\b", re.I)
 DESTRUCTIVE_RE = re.compile(r"^\s*(UPDATE|DELETE)\b", re.I)
+TRUNCATE_RE = re.compile(r"^\s*TRUNCATE\s+TABLE\b", re.I)
 WHERE_RE = re.compile(r"\bWHERE\b", re.I)
 LIMIT_RE = re.compile(r"\bLIMIT\s+\d+", re.I)
 SELECT_RE = re.compile(r"^\s*SELECT\b", re.I)
+WITH_RE = re.compile(r"^\s*WITH\b", re.I)
 # Function wrapped around a column inside a WHERE clause, e.g. YEAR(order_date).
 FUNCTION_ON_COLUMN_RE = re.compile(
     r"\b(YEAR|MONTH|DAY|LOWER|UPPER|DATE|CAST|CONVERT|SUBSTRING|LEFT|RIGHT|TRIM)"
@@ -47,10 +51,88 @@ COLUMN_COMPARISON_RE = re.compile(r"([a-zA-Z_][\w.]*)\s*(=|<>|!=|<|>|LIKE)", re.
 
 
 def _strip_comments(sql: str) -> str:
-    """Remove -- line comments and /* */ block comments from SQL text."""
-    sql = re.sub(r"--[^\n]*", " ", sql)
-    sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.S)
-    return sql
+    """Remove -- line comments and /* */ block comments from SQL text.
+
+    Quote-aware: comment markers inside string literals (e.g.
+    ``WHERE note = 'a -- b'``) are preserved, and SQL's doubled-quote
+    escape (``''``) does not end a string early.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                out.append(sql[i])
+                if sql[i] == quote:
+                    # Doubled quote inside a string is an escaped quote.
+                    if i + 1 < n and sql[i + 1] == quote:
+                        out.append(sql[i + 1])
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if sql.startswith("--", i):
+            end = sql.find("\n", i)
+            i = n if end == -1 else end
+            out.append(" ")
+            continue
+        if sql.startswith("/*", i):
+            end = sql.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            out.append(" ")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _split_statements(text: str) -> list[str]:
+    """Split .sql text on ';' outside string literals.
+
+    A semicolon inside a quoted string (e.g. ``'a;b'``) does not split,
+    and SQL's doubled-quote escape (``''``) is honoured.
+    """
+    statements: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            while i < n:
+                buf.append(text[i])
+                if text[i] == quote:
+                    if i + 1 < n and text[i + 1] == quote:
+                        buf.append(text[i + 1])
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == ";":
+            stmt = "".join(buf).strip()
+            if stmt:
+                statements.append(stmt)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        statements.append(tail)
+    return statements
 
 
 def _where_clause(sql: str) -> str:
@@ -81,10 +163,18 @@ def _top_level_commas(text: str) -> int:
     count = 0
     in_quote = False
     quote_char = ""
-    for ch in text:
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
         if in_quote:
             if ch == quote_char:
+                # Doubled quote inside a string is an escaped quote.
+                if i + 1 < n and text[i + 1] == quote_char:
+                    i += 2
+                    continue
                 in_quote = False
+            i += 1
             continue
         if ch in ("'", '"'):
             in_quote = True
@@ -95,6 +185,7 @@ def _top_level_commas(text: str) -> int:
             depth -= 1
         elif ch == "," and depth == 0:
             count += 1
+        i += 1
     return count
 
 
@@ -107,6 +198,7 @@ def audit_query(query: dict) -> list[dict]:
         row_count = int(query.get("row_count") or 0)
     except (TypeError, ValueError):
         row_count = 0
+    row_count = max(0, row_count)
     findings: list[dict] = []
 
     def add(severity: str, category: str, rule: str, pattern: str, fix: str) -> None:
@@ -131,6 +223,17 @@ def audit_query(query: dict) -> list[dict]:
             "e.g. DELETE FROM <table> WHERE <condition>; and run it inside a "
             "transaction with a SELECT ... WHERE <condition> preview first. "
             "Never run a bare DELETE/UPDATE against a production table.",
+        )
+
+    # High: TRUNCATE TABLE — empties the whole table; it cannot take a WHERE.
+    if TRUNCATE_RE.search(sql):
+        add(
+            "High", "Destructive risk", "NO_WHERE_DESTRUCTIVE",
+            "TRUNCATE TABLE empties the whole table — it cannot take a WHERE clause",
+            "Use DELETE FROM <table> WHERE <condition> inside a transaction "
+            "instead, after a SELECT ... WHERE <condition> preview, so only "
+            "the intended rows are removed. Reserve TRUNCATE for a deliberate, "
+            "reviewed full-table reset.",
         )
 
     # High: CROSS JOIN — cartesian product of two tables.
@@ -169,8 +272,9 @@ def audit_query(query: dict) -> list[dict]:
     # Medium: no LIMIT on an unbounded scan of a large table. A point
     # lookup (WHERE with an equality comparison) is not flagged — it is
     # expected to return few rows. An open scan with no narrowing WHERE
-    # is the smell.
-    if (SELECT_RE.search(sql) and not LIMIT_RE.search(sql)
+    # is the smell. CTEs (WITH ... SELECT) count as SELECTs here.
+    if ((SELECT_RE.search(sql) or WITH_RE.search(sql))
+            and not LIMIT_RE.search(sql)
             and row_count >= LARGE_TABLE_ROWS
             and not COLUMN_COMPARISON_RE.search(where)):
         add(
@@ -220,11 +324,19 @@ def audit_query(query: dict) -> list[dict]:
 
 def load_queries(path: Path) -> list[dict]:
     """Load queries from a JSON file ({"queries": [...]} or a bare list),
-    or from a plain .sql file (one statement per query, split on ';')."""
+    or from a plain .sql file (one statement per query, split on ';'
+    outside string literals)."""
     text = path.read_text(encoding="utf-8")
     if path.suffix.lower() == ".json":
         data = json.loads(text)
-        items = data["queries"] if isinstance(data, dict) else data
+        if isinstance(data, dict):
+            if "queries" not in data:
+                raise ValueError(
+                    "JSON input object must contain a 'queries' list "
+                    f"(got keys: {sorted(data)})")
+            items = data["queries"]
+        else:
+            items = data
         if not isinstance(items, list):
             raise ValueError("JSON input must be a list of queries or an object with a 'queries' list")
         queries = []
@@ -236,12 +348,17 @@ def load_queries(path: Path) -> list[dict]:
             q.setdefault("row_count", 0)
             queries.append(q)
         return queries
-    # Plain .sql: split on semicolons, one statement per query.
-    statements = [s.strip() for s in text.split(";") if s.strip()]
+    # Plain .sql: split on semicolons outside string literals.
+    statements = _split_statements(text)
     return [
         {"name": f"query_{i}", "sql": stmt + ";", "row_count": 0, "table": "", "context": ""}
         for i, stmt in enumerate(statements, 1)
     ]
+
+
+def _cell(value: str) -> str:
+    """Escape one Markdown table cell: pipes and backticks would break the table."""
+    return str(value).replace("|", "\\|").replace("`", "'").replace("\n", " ")
 
 
 def render_markdown(queries: list[dict], findings: list[dict]) -> str:
@@ -265,15 +382,15 @@ def render_markdown(queries: list[dict], findings: list[dict]) -> str:
     ]
     for i, f in enumerate(findings, 1):
         lines.append(
-            f"| {i} | {f['severity']} | {f['query']} | {f['category']} | "
-            f"{f['rule']} | {f['pattern']} |"
+            f"| {i} | {_cell(f['severity'])} | {_cell(f['query'])} | "
+            f"{_cell(f['category'])} | {_cell(f['rule'])} | {_cell(f['pattern'])} |"
         )
     lines += ["", "## Fixes", ""]
     for i, f in enumerate(findings, 1):
         lines.append(f"### {i}. {f['query']} — {f['rule']} ({f['severity']})")
         lines.append("")
         lines.append(f"- **Pattern:** {f['pattern']}")
-        lines.append(f"- **Evidence:** `{f['evidence']}`")
+        lines.append(f"- **Evidence:** `{_cell(f['evidence'])}`")
         lines.append(f"- **Fix:** {f['fix']}")
         lines.append("")
     lines.append("## Clean queries")
@@ -290,6 +407,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--input", required=True, help="Input JSON file of queries (or a plain .sql file)")
     parser.add_argument("--output", required=True, help="Output Markdown report path")
     parser.add_argument("--json", default=None, help="Output JSON path (default: <output stem>.json)")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args(argv)
 
     in_path = Path(args.input)
@@ -299,7 +417,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: input not found: {in_path}", file=sys.stderr)
         return 2
 
-    queries = load_queries(in_path)
+    try:
+        queries = load_queries(in_path)
+    except (ValueError, OSError) as exc:
+        print(f"error: cannot load input {in_path}: {exc}", file=sys.stderr)
+        return 2
+
     findings: list[dict] = []
     for q in queries:
         findings.extend(audit_query(q))
